@@ -110,6 +110,50 @@ exports.login = async (req, res, next) => {
   }
 };
 
+// Sign-in through the CRM login (CRM -> Links). The visitor has already passed the CRM login page;
+// the CRM is asked whether that pass is good, and then the visitor works as the demo account.
+// Many people can use it at the same time: this token is not stored on the user.
+const CRM_GATE_URL =
+  process.env.CRM_GATE_URL || 'https://crm-api.engenx.in/api/public/link-gate/plant-traceability';
+
+exports.gate = async (req, res, next) => {
+  let answer;
+  try {
+    const pass = req.body?.token;
+    answer = await fetch(`${CRM_GATE_URL}/check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: typeof pass === 'string' ? pass : null }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    console.error('CRM login check failed:', err.message);
+    return res.status(503).json({ message: 'The login could not be checked. Please try again.' });
+  }
+  if (answer.status === 401) return res.status(401).json({ message: 'Please sign in' });
+  if (!answer.ok) {
+    return res.status(503).json({ message: 'The login could not be checked. Please try again.' });
+  }
+
+  try {
+    // The demo account: DEMO_USER_EMAIL when it is set, otherwise the oldest Admin.
+    const user = process.env.DEMO_USER_EMAIL
+      ? await User.findOne({ email: process.env.DEMO_USER_EMAIL })
+      : await User.findOne({ role: 'Admin' }).sort({ _id: 1 });
+    if (!user) return res.status(503).json({ message: 'The demo account is missing.' });
+
+    const token = jwt.sign({ id: user._id, role: user.role, gate: true }, process.env.JWT_SECRET, {
+      expiresIn: '1d',
+    });
+    res.json({
+      token,
+      user: { id: user._id, name: user.name, email: user.email, role: user.role },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 exports.logout = (req, res) => {
   res.clearCookie('jwt');
   res.json({ message: 'Logged out successfully' });
@@ -129,7 +173,8 @@ exports.getMe = async (req, res, next) => {
 
     // Optional: also check if this token matches the one stored in DB
     const user = await User.findById(decoded.id);
-    if (!user || user.token !== token) {
+    // A token from the CRM login (gate) is not stored on the user.
+    if (!user || (!decoded.gate && user.token !== token)) {
       return res.status(401).json({ message: 'Invalid or expired token' });
     }
 
